@@ -77,7 +77,7 @@ python -m scripts.evaluate.convert_pdf_to_png
 - [GPT\_Table.py](./scripts/metric/GPT_Table.py): GPT-based table evaluation.
 - [GPT\_Layout.py](./scripts/metric/GPT_Layout.py): GPT-based layout evaluation.
 - [GPT\_Chart.py](./scripts/metric/GPT_Chart.py): GPT-based chart evaluation.
-- [GPT\_ALG.py](./scripts/metric/GPT_ALG.py): GPT-based algorithm pseudocode evaluation.
+- [GPT\_ALG.py](./scripts/metric/GPT_ALG.py): GPT-based algorithm evaluation.
 - [pageiou.py](./scripts/metric/pageiou.py): Implementation of the PageIoU metric.
 - [reading\_order.py](./scripts/metric/reading_order.py): Implementation of the reading-order distance metric.
 - [table\_metric.py](./scripts/metric/table_metric.py): Implementation of the TEDS metric.
@@ -260,10 +260,45 @@ python -m scripts.metric.run_all_score
 
 ### GPT Metrics
 
-- Table
-- Layout
-- Chart
-- Algorithm
+- Table: `VRF-S`
+- Algorithm: `VRF-S`
+- Chart: `VRF-A`
+- Layout: `VRF-A`
+
+### LLM-based VRF Scoring
+
+`VRF-S` and `VRF-A` are the scoring mechanisms used for the LLM-based visual reconstruction evaluation. They are different from the automatic pixel-similarity metric described above.
+
+#### `VRF-S`: strict full-match scoring
+
+`VRF-S` is used for tables and algorithms. For one evaluated item, every LLM-scored dimension must receive its maximum score. The item receives `100` only when all dimensions are full marks; otherwise, it receives `0`.
+
+```text
+VRF-S(item) = 100, if every dimension score is the maximum score
+              0, otherwise
+```
+
+- Table: all four dimensions (`table_structure`, `table_content`, `format_and_alignment`, and `advanced_style`) must be `4/4`.
+- Algorithm: all three dimensions (`structure_and_indentation`, `math_and_content_transcription`, and `style_and_formatting`) must be `5/5`.
+
+For a dataset containing multiple tables or algorithms, the final `VRF-S` is the arithmetic mean of the item-level `0` or `100` scores. It therefore represents the percentage of items that achieve a strict full match.
+
+#### `VRF-A`: average normalized scoring
+
+`VRF-A` is used for charts and page layout. For each evaluated item, the LLM dimension scores are averaged and linearly normalized from the source rubric's minimum and maximum scores to a `0`--`100` scale.
+
+```text
+VRF-A(item) = 100 * (average_score - minimum_score) / (maximum_score - minimum_score)
+```
+
+Because both Chart and Layout use a `0`--`4` rubric, their `VRF-A` is calculated as `average_score * 25`.
+
+- Chart: average the four dimensions (`trend_shape`, `text_labels`, `color_style`, and `local_layout`), each scored from `0` to `4`.
+- Layout: average the three dimensions (`macro_distribution`, `alignment_logic`, and `spacing_proportion`), each scored from `0` to `4`.
+
+For a dataset containing multiple charts or pages, the final `VRF-A` is the arithmetic mean of all item-level `VRF-A` scores.
+
+The GPT metric JSON files store the item-level value as `vrf_s` or `vrf_a` and the dataset-level average under the same key in `summary`. Missing predictions, missing required dimensions, non-numeric scores, and out-of-range scores receive `0` for VRF calculation.
 
 ## Configuration Method
 
