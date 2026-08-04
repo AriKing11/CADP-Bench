@@ -1,5 +1,6 @@
 import base64
 import json
+import math
 import re
 from difflib import SequenceMatcher
 from io import BytesIO
@@ -268,6 +269,82 @@ def extract_overall_score(payload) -> float | None:
         return float(score)
     except (TypeError, ValueError):
         return None
+
+
+def extract_expected_metric_scores(
+    payload,
+    metric_names,
+    minimum_score: float,
+    maximum_score: float,
+) -> list[float] | None:
+    """Return validated scores for every expected metric, or None if invalid."""
+    if maximum_score <= minimum_score or not isinstance(payload, dict):
+        return None
+
+    metric_names = tuple(metric_names)
+    if not metric_names:
+        return None
+
+    metrics = payload.get("metrics")
+    if not isinstance(metrics, dict):
+        return None
+
+    scores = []
+    for metric_name in metric_names:
+        metric_payload = metrics.get(metric_name)
+        if not isinstance(metric_payload, dict):
+            return None
+        raw_score = metric_payload.get("score")
+        if isinstance(raw_score, bool):
+            return None
+        try:
+            score = float(raw_score)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(score) or score < minimum_score or score > maximum_score:
+            return None
+        scores.append(score)
+
+    return scores
+
+
+def compute_vrf_s(
+    payload,
+    metric_names,
+    minimum_score: float,
+    maximum_score: float,
+) -> float:
+    """Strict VRF: 100 only when every required dimension is at full marks."""
+    scores = extract_expected_metric_scores(
+        payload,
+        metric_names,
+        minimum_score,
+        maximum_score,
+    )
+    if scores is None:
+        return 0.0
+    return 100.0 if all(math.isclose(score, maximum_score) for score in scores) else 0.0
+
+
+def compute_vrf_a(
+    payload,
+    metric_names,
+    minimum_score: float,
+    maximum_score: float,
+) -> float:
+    """Average VRF normalized from the source rubric to a 0-100 scale."""
+    scores = extract_expected_metric_scores(
+        payload,
+        metric_names,
+        minimum_score,
+        maximum_score,
+    )
+    if scores is None:
+        return 0.0
+
+    average_score = sum(scores) / len(scores)
+    normalized = 100.0 * (average_score - minimum_score) / (maximum_score - minimum_score)
+    return max(0.0, min(100.0, normalized))
 
 
 def flatten_text(value) -> str:

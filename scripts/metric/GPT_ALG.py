@@ -8,6 +8,7 @@ from ..evaluate.project_paths import CADP_DIR, OUTPUT_DIR
 
 from .gpt_metric_common import (
     attach_computed_overall_score,
+    compute_vrf_s,
     extract_overall_score,
     load_data_payload,
     output_dir_for_metric,
@@ -75,6 +76,15 @@ METRIC_BASE_URL = ""
 METRIC_API_KEY = ""
 METRIC_TIMEOUT = 600
 DPI = 200
+VRF_S_METRICS = (
+    "structure_and_indentation",
+    "math_and_content_transcription",
+    "style_and_formatting",
+)
+VRF_S_MIN_SCORE = 1
+VRF_S_MAX_SCORE = 5
+
+
 class MetricResponseError(RuntimeError):
     def __init__(self, message: str, raw_response: str | None = None):
         super().__init__(message)
@@ -156,6 +166,7 @@ def fallback_pair_result(gt_record: dict | None, pred_record: dict | None, pair_
         "pred_rendered_page_count": None,
         "score": fallback_score_payload(note),
         "overall_score": 1.0,
+        "vrf_s": 0.0,
         "metric_raw_response": None,
     }
 
@@ -204,7 +215,8 @@ def evaluate_pair(metric_model: str, gt_pdf_path: str, pred_pdf_path: str):
     score, raw_response = request_metric_json(metric_model, SYSTEM_PROMPT, user_content)
     score = attach_computed_overall_score(score)
     overall_score = extract_overall_score(score)
-    return score, raw_response, overall_score, len(gt_pages), len(pred_pages)
+    vrf_s = compute_vrf_s(score, VRF_S_METRICS, VRF_S_MIN_SCORE, VRF_S_MAX_SCORE)
+    return score, raw_response, overall_score, vrf_s, len(gt_pages), len(pred_pages)
 
 
 def evaluate_one(metric_model: str, model: str, name: str, gt_groups: dict, pred_groups: dict):
@@ -231,7 +243,7 @@ def evaluate_one(metric_model: str, model: str, name: str, gt_groups: dict, pred
     for pair_index in range(shared_count):
         gt_record = gt_records[pair_index]
         pred_record = pred_records[pair_index]
-        score, raw_response, pair_overall_score, gt_rendered_page_count, pred_rendered_page_count = evaluate_pair(
+        score, raw_response, pair_overall_score, pair_vrf_s, gt_rendered_page_count, pred_rendered_page_count = evaluate_pair(
             metric_model,
             gt_record["pdf_path"],
             pred_record["pdf_path"],
@@ -248,6 +260,7 @@ def evaluate_one(metric_model: str, model: str, name: str, gt_groups: dict, pred
                 "pred_rendered_page_count": pred_rendered_page_count,
                 "score": score,
                 "overall_score": pair_overall_score,
+                "vrf_s": pair_vrf_s,
                 "metric_raw_response": raw_response,
             }
         )
@@ -267,6 +280,7 @@ def evaluate_one(metric_model: str, model: str, name: str, gt_groups: dict, pred
         pair_scores.append(1.0)
 
     extra_pred_count = max(0, len(pred_records) - len(gt_records))
+    page_vrf_s = safe_mean(pair.get("vrf_s") for pair in pairs)
 
     return {
         "name": name,
@@ -275,6 +289,7 @@ def evaluate_one(metric_model: str, model: str, name: str, gt_groups: dict, pred
         "pred_algorithm_count": len(pred_records),
         "matched_pair_count": sum(1 for pair in pairs if pair.get("status") == "scored"),
         "page_score": safe_mean(pair_scores),
+        "vrf_s": page_vrf_s,
         "extra_pred_algorithm_count": extra_pred_count,
         "pairs": pairs,
     }
@@ -317,6 +332,7 @@ def strip_alg_results_for_output(results):
         "pred_algorithm_count",
         "matched_pair_count",
         "page_score",
+        "vrf_s",
         "pairs",
     )
     stripped = []
@@ -332,6 +348,7 @@ def strip_alg_results_for_output(results):
                         "pred_index": pair.get("pred_index"),
                         "status": pair.get("status"),
                         "overall_score": pair.get("overall_score"),
+                        "vrf_s": pair.get("vrf_s"),
                         "score": pair.get("score"),
                         "metric_raw_response": pair.get("metric_raw_response"),
                         "gt_pdf_path": pair.get("gt_pdf_path"),
@@ -345,7 +362,7 @@ def strip_alg_results_for_output(results):
     return stripped
 
 
-def build_summary(results, names, exec_records: dict):
+def build_summary(results, names, exec_records: dict, expected_gt_algorithm_count: int):
     result_by_name = {item["name"]: item for item in results}
     all_page_scores = [result_by_name[name].get("page_score") for name in names if name in result_by_name]
 
@@ -361,10 +378,12 @@ def build_summary(results, names, exec_records: dict):
     total_gt_pairs = 0
     matched_pair_count = 0
     count_mismatch_pair_count = 0
+    all_pair_vrf_s = []
 
     for item in results:
         for pair in item.get("pairs", []):
             total_gt_pairs += 1
+            all_pair_vrf_s.append(float(pair.get("vrf_s") or 0.0))
             if pair.get("status") == "scored":
                 matched_pair_count += 1
             if pair.get("status") == "count_mismatch":
@@ -391,7 +410,7 @@ def build_summary(results, names, exec_records: dict):
         "result_page_count": len(results),
         "error_page_count": max(0, len(names) - len(results)),
         "count_mismatch_page_count": sum(1 for item in results if item.get("status") == "count_mismatch"),
-        "total_gt_algorithm_count": total_gt_pairs,
+        "total_gt_algorithm_count": expected_gt_algorithm_count,
         "matched_pair_count": matched_pair_count,
         "count_mismatch_pair_count": count_mismatch_pair_count,
         "python_and_latex_ok_page_count": len(python_and_latex_ok_page_scores),
@@ -403,6 +422,10 @@ def build_summary(results, names, exec_records: dict):
         "average_score_existing_output_pdf_only": safe_mean(existing_pdf_pair_scores),
         "average_page_score_existing_output_pdf_only": safe_mean(existing_pdf_page_scores),
         "average_page_score_python_ok_and_latex_ok": safe_mean(python_and_latex_ok_page_scores),
+        "vrf_s": safe_mean(
+            all_pair_vrf_s
+            + [0.0] * max(0, expected_gt_algorithm_count - len(all_pair_vrf_s))
+        ),
     }
 
 
@@ -414,7 +437,8 @@ def run_for_model(model: str, names, data_path: Path, gt_groups: dict):
 
     print(f"[alg] start scoring | model={model} | pages={len(names)} | workers={MAX_WORKERS}")
     results, errors = evaluate_dataset(METRIC_MODEL, model, names, gt_groups, pred_groups, MAX_WORKERS)
-    summary = build_summary(results, names, {})
+    expected_gt_algorithm_count = sum(len(gt_groups.get(name, [])) for name in names)
+    summary = build_summary(results, names, {}, expected_gt_algorithm_count)
 
     metric_model_tag = sanitize_filename_component(METRIC_MODEL)
     output = output_dir / f"LLM_gpt_alg_{metric_model_tag}.json"

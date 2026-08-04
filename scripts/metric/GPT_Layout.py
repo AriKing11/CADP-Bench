@@ -7,6 +7,7 @@ from openai import OpenAI
 from ..evaluate.project_paths import OUTPUT_DIR
 from .gpt_metric_common import (
     attach_computed_overall_score,
+    compute_vrf_a,
     DEFAULT_DPI,
     extract_overall_score,
     file_to_base64,
@@ -88,6 +89,13 @@ METRIC_BASE_URL = ""
 METRIC_API_KEY = ""
 METRIC_TIMEOUT = 600
 DPI = DEFAULT_DPI
+VRF_A_METRICS = (
+    "macro_distribution",
+    "alignment_logic",
+    "spacing_proportion",
+)
+VRF_A_MIN_SCORE = 0
+VRF_A_MAX_SCORE = 4
 
 
 class MetricResponseError(RuntimeError):
@@ -157,6 +165,7 @@ def strip_layout_results_for_output(results):
         "pred_rendered_page_count",
         "score",
         "overall_score",
+        "vrf_a",
         "metric_raw_response",
     )
     return [{key: result.get(key) for key in keys if key in result} for result in results]
@@ -185,6 +194,7 @@ def evaluate_one(metric_model: str, model: str, name: str, dpi: int, output_root
             "has_output_pdf": False,
             "score": score,
             "overall_score": 1.0,
+            "vrf_a": 0.0,
         }
 
     gt_page_b64 = file_to_base64(gt_path)
@@ -208,6 +218,7 @@ def evaluate_one(metric_model: str, model: str, name: str, dpi: int, output_root
         "score": score,
         "metric_raw_response": raw_response,
         "overall_score": extract_overall_score(score),
+        "vrf_a": compute_vrf_a(score, VRF_A_METRICS, VRF_A_MIN_SCORE, VRF_A_MAX_SCORE),
     }
 
 
@@ -243,6 +254,7 @@ def evaluate_dataset(metric_model: str, model: str, names, dpi: int, output_root
 def build_summary(results, names, exec_records: dict):
     result_by_name = {item["name"]: item for item in results}
     all_scores = [result_by_name[name].get("overall_score") for name in names if name in result_by_name]
+    all_vrf_a = [float(result_by_name.get(name, {}).get("vrf_a") or 0.0) for name in names]
     existing_pdf_scores = [
         item.get("overall_score")
         for item in results
@@ -263,6 +275,7 @@ def build_summary(results, names, exec_records: dict):
         "average_score_python_ok_and_latex_ok": safe_mean(python_and_latex_ok_scores),
         "average_score_all_pages": safe_mean(all_scores),
         "average_score_existing_output_pdf_only": safe_mean(existing_pdf_scores),
+        "vrf_a": safe_mean(all_vrf_a),
     }
 
 

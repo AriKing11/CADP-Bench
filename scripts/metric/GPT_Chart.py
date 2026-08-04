@@ -13,6 +13,7 @@ from .matching_utils import optimal_row_matching
 from .gpt_metric_common import (
     attach_computed_overall_score,
     caption_similarity,
+    compute_vrf_a,
     extract_overall_score,
     file_to_base64,
     flatten_text,
@@ -93,6 +94,14 @@ MAX_WORKERS = 128
 METRIC_BASE_URL = ""
 METRIC_API_KEY = ""
 METRIC_TIMEOUT = 600
+VRF_A_METRICS = (
+    "trend_shape",
+    "text_labels",
+    "color_style",
+    "local_layout",
+)
+VRF_A_MIN_SCORE = 0
+VRF_A_MAX_SCORE = 4
 
 
 class MetricResponseError(RuntimeError):
@@ -309,7 +318,7 @@ def sanitize_for_output(value):
 
 def strip_chart_results_for_output(results):
     page_keys = ("name", "page_status", "gt_chart_count", "pred_chart_count", "pair_count")
-    pair_keys = ("pair_index", "status", "score", "overall_score", "metric_raw_response")
+    pair_keys = ("pair_index", "status", "score", "overall_score", "vrf_a", "metric_raw_response")
     cleaned_results = []
     for result in results:
         cleaned_result = {key: result.get(key) for key in page_keys if key in result}
@@ -344,6 +353,7 @@ def evaluate_chart_pair(metric_model: str, gt_image: Path, pred_image: Path):
     return {
         "score": score,
         "raw_response": raw_response,
+        "vrf_a": compute_vrf_a(score, VRF_A_METRICS, VRF_A_MIN_SCORE, VRF_A_MAX_SCORE),
     }
 
 
@@ -372,6 +382,7 @@ def evaluate_one(metric_model: str, model: str, name: str, output_root: Path):
             if not PREVIEW_ONLY:
                 pair["score"] = fallback_score_payload("missing pred mineru; page assigned score 1 for this chart")
                 pair["overall_score"] = 1.0
+                pair["vrf_a"] = 0.0
             pair_results.append(pair)
         return {
             "name": name,
@@ -404,6 +415,7 @@ def evaluate_one(metric_model: str, model: str, name: str, output_root: Path):
             if not PREVIEW_ONLY:
                 pair["score"] = fallback_score_payload("no matched pred chart; assigned score 1")
                 pair["overall_score"] = 1.0
+                pair["vrf_a"] = 0.0
             pair_results.append(pair)
             continue
 
@@ -427,10 +439,12 @@ def evaluate_one(metric_model: str, model: str, name: str, output_root: Path):
                 pair["score"] = metric_result["score"]
                 pair["metric_raw_response"] = metric_result["raw_response"]
                 pair["overall_score"] = extract_overall_score(metric_result["score"])
+                pair["vrf_a"] = metric_result["vrf_a"]
                 pair["status"] = "scored"
             else:
                 pair["score"] = fallback_score_payload("matched pred mineru image missing; assigned score 1")
                 pair["overall_score"] = 1.0
+                pair["vrf_a"] = 0.0
         pair_results.append(pair)
 
     for pred_idx, pred_item in enumerate(pred_charts):
@@ -450,6 +464,7 @@ def evaluate_one(metric_model: str, model: str, name: str, output_root: Path):
         if not PREVIEW_ONLY:
             pair["score"] = fallback_score_payload("no matched gt chart; assigned score 1")
             pair["overall_score"] = 1.0
+            pair["vrf_a"] = 0.0
         pair_results.append(pair)
 
     return {
@@ -491,16 +506,20 @@ def evaluate_dataset(metric_model: str, model: str, names, output_root: Path, ma
     return results, errors
 
 
-def build_summary(results, names):
+def build_summary(results, names, expected_gt_chart_count: int):
     if not PREVIEW_ONLY:
         all_scores = []
         existing_pred_mineru_scores = []
         matched_scores = []
-        total_gt_chart_count = 0
+        all_gt_vrf_a = []
 
         for page in results:
             page_scores = [item.get("overall_score") for item in page.get("pairs", []) if item.get("overall_score") is not None]
-            total_gt_chart_count += page.get("gt_chart_count", 0) or 0
+            gt_chart_count = page.get("gt_chart_count", 0) or 0
+            all_gt_vrf_a.extend(
+                float(item.get("vrf_a") or 0.0)
+                for item in page.get("pairs", [])[:gt_chart_count]
+            )
             all_scores.extend(page_scores)
             if page.get("page_status") != "missing_pred_mineru":
                 existing_pred_mineru_scores.extend(page_scores)
@@ -514,7 +533,7 @@ def build_summary(results, names):
             "mode": "score",
             "requested_page_count": len(names),
             "result_page_count": len(results),
-            "total_gt_chart_count": total_gt_chart_count,
+            "total_gt_chart_count": expected_gt_chart_count,
             "missing_pred_mineru_page_count": sum(1 for page in results if page.get("page_status") == "missing_pred_mineru"),
             "matched_chart_count": sum(
                 1
@@ -534,13 +553,18 @@ def build_summary(results, names):
                 if existing_pred_mineru_scores else None
             ),
             "average_score_matched_pairs_only": sum(matched_scores) / len(matched_scores) if matched_scores else None,
+            "vrf_a": (
+                sum(all_gt_vrf_a) / expected_gt_chart_count
+                if expected_gt_chart_count
+                else None
+            ),
         }
 
     return {
         "mode": "preview",
         "requested_page_count": len(names),
         "result_page_count": len(results),
-        "total_gt_chart_count": sum(page.get("gt_chart_count", 0) or 0 for page in results),
+        "total_gt_chart_count": expected_gt_chart_count,
         "total_pred_chart_count": sum((page.get("pred_chart_count") or 0) for page in results),
         "missing_pred_mineru_page_count": sum(1 for page in results if page.get("page_status") == "missing_pred_mineru"),
         "paired_chart_count": sum(
@@ -570,7 +594,12 @@ def run_for_model(model: str, names):
     mode = "preview" if PREVIEW_ONLY else "score"
     print(f"[chart] start {mode} | model={model} | pages={len(names)} | workers={MAX_WORKERS}")
     results, errors = evaluate_dataset(METRIC_MODEL, model, names, OUTPUT_DIR, MAX_WORKERS)
-    summary = build_summary(results, names)
+    expected_gt_chart_count = 0
+    for name in names:
+        gt_items = load_content_list(gt_mineru_dir(name))
+        if gt_items is not None:
+            expected_gt_chart_count += len(ordered_items(gt_items, "image"))
+    summary = build_summary(results, names, expected_gt_chart_count)
 
     metric_model_tag = sanitize_filename_component(METRIC_MODEL)
     if PREVIEW_ONLY:
